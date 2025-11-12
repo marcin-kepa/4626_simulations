@@ -1,0 +1,14 @@
+{
+  "name": "4626-sims",
+  "version": "0.0.1",
+  "description": "",
+  "author": "Marcin Kepa",
+  "license": "AGPL-3.0",
+  "devDependencies": {
+    "ts-node": "^10.9.2"
+  },
+  "publishConfig": {
+    "access": "restricted",
+    "registry": " https://registry.npmjs.org"
+  }
+}

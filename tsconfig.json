@@ -1,0 +1,16 @@
+{
+  "compilerOptions": {
+    "target": "es2022",
+    "module": "commonjs",
+    "strict": false,
+    "esModuleInterop": true,
+    "outDir": "dist",
+    "declaration": true,
+    "removeComments": true,
+    "rootDirs": ["./src", "./scripts",
+      "./test"
+    ],
+    "strictNullChecks": false,
+    "resolveJsonModule": true
+  }
+}
