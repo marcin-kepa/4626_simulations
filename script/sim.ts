@@ -1,10 +1,9 @@
 /*
   ERC-4626-ish vault simulation with per-user principal accounts + yield bucket.
-  - 5 users
-  - 20 time steps
+  - n users
+  - x time steps
   - Each step: random deposits/withdrawals/idle + vault PnL
-  - Withdrawals are satisfied from user's principal first, then from yield (profit) if available.
-  - Final step ensures exchange rate > 1.0.
+  - Withdrawals are satisfied from users principal or yield depending on withdrawalMode
 */
 
 type UserId = number;
@@ -38,14 +37,17 @@ class RNG {
     }
 }
 
+type WithdrawalMode = "proportional" | "principalFirst";
+
 class Vault4626Sim {
     users: UserState[];
     totalShares: number;
     totalAssets: number;
     rng: RNG;
     private yieldTracked: number;
+    private withdrawalMode: WithdrawalMode;
 
-    constructor(userCount = 5, seed = 42) {
+    constructor(userCount = 5, seed = 42, options: { withdrawalMode?: WithdrawalMode } = {}) {
         this.users = Array.from({ length: userCount }, (_, i) => ({
             id: i,
             shares: 0,
@@ -55,6 +57,11 @@ class Vault4626Sim {
         this.totalAssets = 0;
         this.rng = new RNG(seed);
         this.yieldTracked = 0;
+        this.withdrawalMode = options.withdrawalMode ?? "proportional";
+    }
+
+    setWithdrawalMode(mode: WithdrawalMode) {
+        this.withdrawalMode = mode;
     }
 
     // --- Core accounting helpers ---
@@ -122,14 +129,46 @@ class Vault4626Sim {
         // Update user first
         u.shares -= sharesBurn;
 
-        // Principal first
-        const principalConsumed = Math.min(assetsOut, u.principal);
-        u.principal -= principalConsumed;
-        const profitPortion = Math.max(assetsOut - principalConsumed, 0);
-        if (profitPortion > 0) {
-            this.yieldTracked = Math.max(this.yieldTracked - profitPortion, 0);
+        const availablePrincipal = u.principal;
+        const availableYield = Math.max(this.yieldTracked, 0);
+
+        let principalPortion: number;
+        let desiredYieldPortion: number;
+
+        if (this.withdrawalMode === "principalFirst") {
+            principalPortion = Math.min(assetsOut, availablePrincipal);
+            desiredYieldPortion = Math.max(assetsOut - principalPortion, 0);
+        } else {
+            const principalShareOfValue =
+                maxUserAssetValue > 0 && availablePrincipal > 0 ? assetsOut / maxUserAssetValue : 0;
+            principalPortion = Math.min(availablePrincipal * principalShareOfValue, assetsOut, availablePrincipal);
+            desiredYieldPortion = Math.max(assetsOut - principalPortion, 0);
         }
-        // Profit portion implicitly comes from yield (we'll recompute yield via totalAssets - sum(principal))
+
+        let yieldPortion = Math.min(desiredYieldPortion, availableYield);
+        let totalAllocated = principalPortion + yieldPortion;
+
+        if (totalAllocated < assetsOut) {
+            const shortfall = assetsOut - totalAllocated;
+            const extraPrincipal = Math.min(shortfall, availablePrincipal - principalPortion);
+            principalPortion += extraPrincipal;
+            totalAllocated = principalPortion + yieldPortion;
+        }
+
+        const remainingGap = assetsOut - totalAllocated;
+        if (remainingGap > 1e-6) {
+            console.log(
+                `Withdrawal shortfall: gap=${remainingGap} | withdraw=${assetsOut} | userValue=${maxUserAssetValue} | userPrincipal=${availablePrincipal} | yieldTracked=${this.yieldTracked}`,
+            );
+            process.exit(1);
+        }
+
+        u.principal = Math.max(availablePrincipal - principalPortion, 0);
+
+        if (yieldPortion > 0) {
+            console.log(`tapping into yield account: ${yieldPortion}`);
+            this.yieldTracked = Math.max(this.yieldTracked - yieldPortion, 0);
+        }
         // Reduce vault assets & shares
         this.totalShares -= sharesBurn;
         this.totalAssets -= assetsOut;
@@ -144,7 +183,7 @@ class Vault4626Sim {
         this.totalAssets *= (1 + returnPct);
         const delta = this.totalAssets - preAssets;
         if (delta !== 0) {
-            this.yieldTracked = Math.max(this.yieldTracked + delta, 0);
+            this.yieldTracked = this.yieldTracked + delta;
         }
         // No direct changes to shares or principals here.
     }
@@ -155,8 +194,8 @@ class Vault4626Sim {
         // bias: more deposits early, mixed mid, some withdrawals later
         const r = this.rng.next();
         let type: Action["type"];
-        if (r < 0.45) type = "deposit";
-        else if (r < 0.75) type = "idle";
+        if (r < 0.35) type = "deposit";
+        else if (r < 0.63) type = "idle";
         else type = "withdraw";
 
         // Size heuristics
@@ -181,8 +220,8 @@ class Vault4626Sim {
     private randomReturn(step: number): number {
         // General range: -2% .. +5%
         // Early steps: smaller variance; later: larger dispersion.
-        const base = this.rng.range(-0.04, 0.05);
-        const volKick = step > 10 ? this.rng.range(-0.01, 0.01) : this.rng.range(-0.005, 0.005);
+        const base = this.rng.range(-0.01, 0.05);
+        const volKick = step > 10 ? this.rng.range(-0.035, 0.01) : this.rng.range(-0.009, 0.005);
         return base + volKick;
     }
 
@@ -230,17 +269,28 @@ class Vault4626Sim {
     report() {
         const rows = this.users.map(u => {
             const value = this.userAssetValue(u);
+            const diff = u.principal - value;
             return {
                 user: `User${u.id + 1}`,
                 principal: round2(u.principal),
                 shares: round4(u.shares),
                 shareValueInAssets: round2(value),
+                principalShareDiff: round2(diff),
             };
         });
 
         const aggregatePrincipal = round2(this.users.reduce((s, u) => s + u.principal, 0));
         const yieldDerived = round2(this.yieldAccount);
         const yieldTracked = round2(this.trackedYieldAccount);
+        const diffSum = round2(this.users.reduce((s, u) => s + (u.principal - this.userAssetValue(u)), 0));
+        const diffPositiveSum = round2(this.users.reduce((s, u) => {
+            const diff = u.principal - this.userAssetValue(u);
+            return diff > 0 ? s + diff : s;
+        }, 0));
+        const diffNegativeSum = round2(this.users.reduce((s, u) => {
+            const diff = u.principal - this.userAssetValue(u);
+            return diff < 0 ? s + diff : s;
+        }, 0));
 
         const summary = {
             totalAssets: round2(this.totalAssets),
@@ -252,6 +302,9 @@ class Vault4626Sim {
             yieldDiff: round2(yieldTracked - yieldDerived),
             principalPlusDerived: round2(aggregatePrincipal + yieldDerived),
             principalPlusTracked: round2(aggregatePrincipal + yieldTracked),
+            principalShareDiffSum: diffSum,
+            principalShareDiffPositiveSum: diffPositiveSum,
+            principalShareDiffNegativeSum: diffNegativeSum,
         };
 
         return { rows, summary };
@@ -260,13 +313,20 @@ class Vault4626Sim {
     print() {
         const { rows, summary } = this.report();
         console.log("\n=== Per-User Balances ===");
-        console.log(pad("User", 8), pad("Principal", 12), pad("Shares", 14), pad("Share Value (assets)", 22));
+        console.log(
+            pad("User", 8),
+            pad("Principal", 12),
+            pad("Shares", 14),
+            pad("Share Value (assets)", 22),
+            pad("Diff (principal-value)", 28),
+        );
         for (const r of rows) {
             console.log(
                 pad(r.user, 8),
                 pad(r.principal.toFixed(2), 12),
                 pad(r.shares.toFixed(4), 14),
                 pad(r.shareValueInAssets.toFixed(2), 22),
+                pad(r.principalShareDiff.toFixed(2), 28),
             );
         }
 
@@ -280,6 +340,9 @@ class Vault4626Sim {
         console.log(`Yield Difference:  ${summary.yieldDiff.toFixed(2)}  (Tracked - Derived)`);
         console.log(`Principal + Yield (Derived): ${summary.principalPlusDerived.toFixed(2)}  (should ≈ Total Assets)`);
         console.log(`Principal + Yield (Tracked): ${summary.principalPlusTracked.toFixed(2)}`);
+        console.log(`Sum of (Principal - Share Value): ${summary.principalShareDiffSum.toFixed(2)}`);
+        console.log(`Sum of positive (Principal - Value): ${summary.principalShareDiffPositiveSum.toFixed(2)}  (principal surplus)`);
+        console.log(`Sum of negative (Principal - Value): ${summary.principalShareDiffNegativeSum.toFixed(2)}  (principal shortfall)`);
     }
 }
 
@@ -296,7 +359,7 @@ function pad(s: string | number, n: number) {
 // --- main ---
 
 function main() {
-    const sim = new Vault4626Sim(30, /*seed*/ 2137);
+    const sim = new Vault4626Sim(30, /*seed*/ 3150, { withdrawalMode: "proportional" });
     sim.run(60);
     sim.print();
 }
